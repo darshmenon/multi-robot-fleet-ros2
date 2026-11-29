@@ -16,8 +16,9 @@ Checks per robot
 
 Optional ros2_pulse
 ───────────────────
-  If ros2_pulse (apt: ros-humble-ros2-pulse) is running (LD_PRELOAD probe, jsonl logs, e.g.
-  `multi_robot.launch.py pulse:=true`), odom_hz / scan_hz come from its logs and this node does
+  If ros2_pulse (apt: ros-humble-ros2-pulse) is running (LD_PRELOAD probe with jsonl logs:
+  export LD_PRELOAD=/opt/ros/humble/lib/libros2_pulse.so ROS_TOPIC_STATS_FORMAT=jsonl
+  before launching), odom_hz / scan_hz come from its logs and this node does
   not subscribe to every robot's /odom and /scan itself. Without fresh pulse logs, or for a
   robot pulse has not seen, it keeps the subscriptions below, so nothing needs installing.
   Pulse rates are 5 s window averages: slower to react than the 2 s subscription window.
