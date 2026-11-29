@@ -129,6 +129,30 @@ class TestDeadlockWiring(unittest.TestCase):
         self.assertEqual(last_report(node, '/fleet/doctor/deadlock')['overall'], 'OK')
 
 
+class TestDeadlockCheckAll(unittest.TestCase):
+    """Regression: recovery must start only for a robot that has timed out."""
+
+    def run_check(self, ages):
+        node = make(deadlock_recovery.DeadlockRecovery, stuck_timeout=5.0)
+        for ns, age in ages.items():
+            t = node._trackers[ns]
+            t.mission_state = 'NAVIGATING'
+            t.last_progress_time = time.monotonic() - age
+        with patch.object(deadlock_recovery.threading, 'Thread') as thread:
+            node._check_all()
+        return node, [c.kwargs['args'][0] for c in thread.call_args_list]
+
+    def test_not_timed_out_does_nothing(self):
+        node, started = self.run_check({'robot1': 1})
+        self.assertEqual(started, [])
+        self.assertFalse(node._trackers['robot1'].recovering)
+
+    def test_only_timed_out_robot_recovers(self):
+        node, started = self.run_check({'robot1': 10, 'robot2': 1})
+        self.assertEqual(started, ['robot1'])
+        self.assertFalse(node._trackers['robot2'].recovering)
+
+
 class TestCollisionWiring(unittest.TestCase):
     def test_dead_sensor(self):
         node = make(collision_monitor.CollisionMonitor, emit_doctor=True, robot_ns='robot1')

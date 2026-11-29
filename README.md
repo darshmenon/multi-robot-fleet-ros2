@@ -194,6 +194,8 @@ Those three scripts can also publish these findings when started with `-p emit_d
 
 The namespace and TF-prefix checks are not called by any node. Tested only on synthetic fleet states with ROS stubbed; **not run on a live fleet**.
 
+Fixed: `deadlock_recovery.py` no longer raises `UnboundLocalError`, or starts recovery early, for a navigating robot that has not moved but has not yet timed out. Covered by a stubbed regression test; **not run on a live fleet**.
+
 ---
 
 ## Roadmap

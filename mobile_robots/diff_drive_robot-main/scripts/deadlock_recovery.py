@@ -200,10 +200,11 @@ class DeadlockRecovery(Node):
                     t.last_progress_time = time.monotonic()
                     continue
                 elapsed = time.monotonic() - t.last_progress_time
-                if elapsed >= self._timeout:
-                    t.recovering = True
-                    goal_handle = t.active_goal_handle
-                    goal_pose   = t.active_goal_pose
+                if elapsed < self._timeout:
+                    continue
+                t.recovering = True
+                goal_handle = t.active_goal_handle
+                goal_pose   = t.active_goal_pose
 
             self.get_logger().warn(
                 f'[deadlock] {ns} stuck for {elapsed:.0f}s — triggering recovery')
