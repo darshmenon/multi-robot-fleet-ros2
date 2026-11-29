@@ -23,6 +23,8 @@ Parameters
   reverse_duration     (float) seconds to reverse during recovery  (default 1.5)
   spin_duration        (float) seconds to spin during recovery  (default 2.0)
   recover_pause        (float) seconds to wait before re-issuing goal  (default 1.0)
+  emit_doctor          (bool)  publish fleet_doctor STUCK / BLOCKING findings
+                               to /fleet/doctor/deadlock  (default false)
 
 Usage
 ─────
@@ -103,6 +105,13 @@ class DeadlockRecovery(Node):
 
         self.create_subscription(String, '/mission/state', self._mission_cb, 20)
 
+        self.declare_parameter('emit_doctor', False)
+        self._doctor = None
+        if self.get_parameter('emit_doctor').value:
+            import fleet_doctor
+            self._doctor = fleet_doctor
+            self._doctor_pub = self.create_publisher(String, '/fleet/doctor/deadlock', 10)
+
         check_period = self.get_parameter('check_period').value
         self.create_timer(check_period, self._check_all)
 
@@ -152,7 +161,29 @@ class DeadlockRecovery(Node):
 
     # ── Progress check ────────────────────────────────────────────────────────
 
+    def _emit_doctor(self):
+        """Publish findings for the current tracker state; changes no tracker."""
+        snapshot = {}
+        for ns, t in self._trackers.items():
+            with t.lock:
+                snapshot[ns] = {
+                    'navigating': t.mission_state == 'NAVIGATING' or t.active_goal_handle is not None,
+                    'pos': t.pos,
+                    'last_progress_pos': t.last_progress_pos,
+                    'seconds_since_progress': time.monotonic() - t.last_progress_time,
+                }
+        findings = self._doctor.check_stuck(snapshot, self._timeout, self._thresh)
+        stuck = {f.robot for f in findings}
+        for ns, s in snapshot.items():
+            s['stuck'] = ns in stuck
+        findings += self._doctor.check_blocking(snapshot)
+        out      = String()
+        out.data = self._doctor.report_json(findings)
+        self._doctor_pub.publish(out)
+
     def _check_all(self):
+        if self._doctor is not None:
+            self._emit_doctor()
         for ns, t in self._trackers.items():
             with t.lock:
                 if t.recovering:

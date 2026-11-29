@@ -29,6 +29,8 @@ Parameters
   watch_all_around   ignore FOV, use 360°  (default: false)
   relay_mode         enable relay pipeline (default: false)
   publish_hz         watchdog timer rate   (default: 20)
+  emit_doctor        also publish fleet_doctor findings to
+                     /<ns>/collision_monitor/doctor  (default: false)
 
 Usage
 ─────
@@ -87,6 +89,14 @@ class CollisionMonitor(Node):
 
         self._cmd_pub   = self.create_publisher(Twist,  f'{pre}/cmd_vel',                   10)
         self._state_pub = self.create_publisher(String, f'{pre}/collision_monitor/state',    10)
+
+        self.declare_parameter('emit_doctor', False)
+        self._ns     = ns
+        self._doctor = None
+        if self.get_parameter('emit_doctor').value:
+            import fleet_doctor
+            self._doctor     = fleet_doctor
+            self._doctor_pub = self.create_publisher(String, f'{pre}/collision_monitor/doctor', 10)
 
         self.create_subscription(LaserScan, f'{pre}/scan', self._scan_cb, 10)
 
@@ -160,6 +170,12 @@ class CollisionMonitor(Node):
         msg = String()
         msg.data = json.dumps(payload)
         self._state_pub.publish(msg)
+
+        if self._doctor is not None:
+            out      = String()
+            out.data = self._doctor.report_json(
+                self._doctor.check_collision_state({self._ns: payload}))
+            self._doctor_pub.publish(out)
 
     def _publish_watchdog(self):
         """

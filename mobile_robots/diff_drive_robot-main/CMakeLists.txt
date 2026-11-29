@@ -38,6 +38,7 @@ install(
     scripts/task_allocator.py
     scripts/obstacle_tracker.py
     scripts/fleet_health.py
+    scripts/fleet_doctor.py
     scripts/frontier_coordinator.py
     scripts/priority_collision_avoidance.py
     scripts/deadlock_recovery.py

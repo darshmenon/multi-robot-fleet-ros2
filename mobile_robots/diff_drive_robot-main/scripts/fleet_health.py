@@ -40,6 +40,9 @@ Usage
 
   # Or via fleet_manager:
   ros2 run diff_drive_robot fleet_manager.py health
+
+  # Also publish fleet_doctor findings to /fleet/doctor/health (off by default):
+  ros2 run diff_drive_robot fleet_health.py --ros-args -p emit_doctor:=true
 """
 
 import json
@@ -123,6 +126,12 @@ class FleetHealthMonitor(Node):
         self._frontiers = 0
         self.create_subscription(String, '/exploration/stats', self._stats_cb, 10)
         self._pub = self.create_publisher(String, '/fleet/health', 10)
+        self.declare_parameter('emit_doctor', False)
+        self._doctor = None
+        if self.get_parameter('emit_doctor').value:
+            import fleet_doctor
+            self._doctor = fleet_doctor
+            self._doctor_pub = self.create_publisher(String, '/fleet/doctor/health', 10)
 
         self.create_timer(1.0, self._tick)
 
@@ -215,6 +224,7 @@ class FleetHealthMonitor(Node):
         with self._lock:
             robots = sorted(self._known_robots)
             report = {}
+            snapshot = {}
             stalled_s = time.monotonic() - self._prog_changed
             stalled = progress_stalled(self._prog_sig is not None, stalled_s, self._frontiers, self._stall_s)
             if stalled and not self._stall_warned:
@@ -237,6 +247,7 @@ class FleetHealthMonitor(Node):
                 mission = self._mission_states.get(ns, 'UNKNOWN')
                 col     = self._collision_states.get(ns, {})
                 col_state = col.get('state', 'UNKNOWN')
+                snapshot[ns] = {'odom_hz': odom_hz, 'scan_hz': scan_hz, 'nav2': nav2_ok}
 
                 if odom_hz < 0.1 or scan_hz < 0.1:
                     overall = 'ERROR'
@@ -270,6 +281,16 @@ class FleetHealthMonitor(Node):
         msg      = String()
         msg.data = json.dumps(report)
         self._pub.publish(msg)
+
+        if self._doctor is not None:
+            with self._lock:
+                collision = {ns: self._collision_states[ns]
+                             for ns in snapshot if ns in self._collision_states}
+            findings = (self._doctor.check_health(snapshot, stalled)
+                        + self._doctor.check_collision_state(collision))
+            out      = String()
+            out.data = self._doctor.report_json(findings)
+            self._doctor_pub.publish(out)
 
 
 # ── CLI ────────────────────────────────────────────────────────────────────────
