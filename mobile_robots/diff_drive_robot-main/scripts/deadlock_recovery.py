@@ -133,18 +133,29 @@ class DeadlockRecovery(Node):
             data = json.loads(msg.data)
         except Exception:
             return
+        if not isinstance(data, dict):
+            return
 
         ns = data.get('robot', '')
         if ns not in self._trackers:
             return
 
+        pose = data.get('pose')
+        goal_pose = None
+        if isinstance(pose, (list, tuple)) and len(pose) >= 2:
+            try:
+                yaw_deg = float(pose[2]) if len(pose) > 2 else 0.0
+                x, y = float(pose[0]), float(pose[1])
+            except (TypeError, ValueError):
+                return          # malformed pose: ignore the whole message
+            if all(math.isfinite(v) for v in (x, y, yaw_deg)):
+                goal_pose = self._make_pose(x, y, yaw_deg)
+
         t = self._trackers[ns]
         with t.lock:
             t.mission_state = data.get('state', 'IDLE')
-            pose = data.get('pose')
-            if pose and len(pose) >= 2:
-                yaw_deg = float(pose[2]) if len(pose) > 2 else 0.0
-                t.active_goal_pose = self._make_pose(float(pose[0]), float(pose[1]), yaw_deg)
+            if goal_pose is not None:
+                t.active_goal_pose = goal_pose
             if t.mission_state in ('DONE', 'FAILED', 'IDLE'):
                 t.active_goal_handle = None
 
