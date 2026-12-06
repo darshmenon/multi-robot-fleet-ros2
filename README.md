@@ -1,6 +1,47 @@
 # multi-robot-fleet-ros2
 
+[![CI](https://github.com/darshmenon/multi-robot-fleet-ros2/actions/workflows/ci.yml/badge.svg)](https://github.com/darshmenon/multi-robot-fleet-ros2/actions/workflows/ci.yml)
+![ROS 2 Humble](https://img.shields.io/badge/ROS_2-Humble-22314E?logo=ros)
+![Gazebo Harmonic](https://img.shields.io/badge/Gazebo-Harmonic-orange)
+![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)
+
 A ROS 2 monorepo for multi-robot fleet management, combining autonomous mobile robots (AMRs), mobile manipulators (UR3), and fleet coordination via Open-RMF.
+
+**What it does:** AMRs navigate a warehouse with Nav2 and SLAM, hand payloads to a UR3 arm, and take natural-language pick-and-place commands through an LLM planner. Open-RMF handles fleet coordination. Parts are verified in simulation or with stubbed unit tests only; see the Roadmap for what is still unproven.
+
+<!-- TODO: add a GIF of the AMR to UR3 handoff in Gazebo: docs/assets/handoff.gif -->
+
+## Architecture
+
+```mermaid
+flowchart LR
+    User([Operator / NL command]) --> LLM[ur_llm_planner<br/>Ollama or Claude]
+    LLM --> HC[Handoff coordinator FSM]
+    RMF[Open-RMF<br/>schedule + dispatcher] --> FA[diff_drive_fleet_adapter]
+    FA -->|navigate_to_pose| NAV[Nav2 + SLAM<br/>diff_drive_robot AMRs]
+    HC --> NAV
+    HC --> MOVEIT[MoveIt 2<br/>UR3 + gripper]
+    HC --> LLM
+    FH[fleet_health / deadlock_recovery<br/>collision_monitor] -.monitors.-> NAV
+    FH -.doctor findings.-> DOC[/fleet/doctor/*/]
+```
+
+## AMR to UR3 handoff
+
+```mermaid
+sequenceDiagram
+    participant A as AMR (Nav2)
+    participant H as Handoff coordinator
+    participant L as LLM planner
+    participant U as UR3 (MoveIt 2)
+    A->>H: arrived at handoff zone
+    H->>L: /vla_instruction (pick box from AMR)
+    L->>U: action sequence
+    U->>U: pick, place
+    U-->>H: done
+    H-->>L: /vla/task_feedback
+    H->>A: continue delivery
+```
 
 ---
 
@@ -32,10 +73,11 @@ multi-robot-fleet-ros2/
 ├── interfaces/                  # Shared ROS 2 message/service interfaces
 │   └── ur_interfaces/
 │
-├── tests/                       # Integration and system tests
+├── tests/                       # Unit tests (test_*.py), planner evaluator, sim scripts
 │   └── testing/
 │
-└── docs/                        # Architecture docs, guides, and notes
+├── TODO.md
+└── setup.sh
 ```
 
 ---
@@ -57,11 +99,20 @@ multi-robot-fleet-ros2/
 | `robotiq_description` | Robotiq 2F-85 gripper URDF |
 | `onrobot_description` | OnRobot gripper description |
 
+| Perception |
+|:---:|
+| <img src="docs/assets/manipulation/ur3_pointcloud_rviz.png" alt="UR3 with gripper and point cloud in RViz" width="260"><br>UR3 with gripper and depth point cloud in RViz |
+
 ### Fleet Management
 | Package | Description |
 |---|---|
 | `rmf_demos` | Open-RMF fleet adapter, task dispatcher, and map demos for heterogeneous fleet coordination. |
 | `diff_drive_fleet_adapter` | Custom Open-RMF fleet adapter for `diff_drive_robot` — talks directly to its namespaced Nav2 `navigate_to_pose` action and tf, no REST layer. Connects to the RMF schedule node; end-to-end task dispatch against real Nav2 navigation is not yet verified (see Roadmap). |
+
+### Multi-Agent Path Finding (MAPF)
+| Component | Description |
+|---|---|
+| `cbs_planner.py` | Conflict-Based Search over a downsampled `/map`: computes joint conflict-free grid paths for a batch of robots and sends each as dense waypoints to Nav2 `NavigateThroughPoses`. Complements the reactive `priority_collision_avoidance.py`. See the docstring in `mobile_robots/diff_drive_robot-main/scripts/cbs_planner.py` for parameters and usage. |
 
 ### Simulation
 | Package | Description |
@@ -216,6 +267,7 @@ Fixed: `deadlock_recovery.py` no longer raises `UnboundLocalError`, or starts re
 ---
 
 ## What We Can Build Next
+Ideas beyond the Roadmap checklist above.
 
 ### RMF Integration
 | Feature | Description |
@@ -244,6 +296,12 @@ Fixed: `deadlock_recovery.py` no longer raises `UnboundLocalError`, or starts re
 | **Object detection node** | Add a YOLO or DepthAI node publishing `DetectedObjectArray`; feed detected poses directly into the LLM planner prompt. |
 | **Rosbag training loop** | Automate: record demo → replay → extract episodes → run `train_bc.py` behavior cloning in one launch file. |
 | **Restore SmolVLA inference** | Rebuild the deleted `ur_smolvla` package with an updated model checkpoint wired as a second LLM planner backend. |
+
+---
+
+## License
+
+MIT, see [LICENSE](LICENSE). Vendored third-party packages (for example `rmf_demos`, `ur_description`, gripper descriptions) keep the licenses declared in their own `package.xml` and source headers.
 
 ---
 
