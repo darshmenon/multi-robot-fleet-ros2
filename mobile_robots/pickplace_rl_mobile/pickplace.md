@@ -1,0 +1,1 @@
+- level 1b queued after the diagnosis (chained on pickplace-diag done). run.sh: --target-z 0.1375, seeds 200-219, D=0 and 0.5. Local simulation only, nothing committed.

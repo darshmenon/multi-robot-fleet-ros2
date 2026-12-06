@@ -11,7 +11,8 @@ to improve policy robustness and sim-to-real transferability:
 """
 
 import numpy as np
-from dataclasses import dataclass, field
+from collections import deque
+from dataclasses import dataclass
 from typing import Tuple
 
 
@@ -50,15 +51,31 @@ class RandomizationConfig:
     # Action noise (for robustness)
     action_noise_std: float = 0.02
 
+    # Action-execution latency (control-loop/actuation lag), in env steps
+    action_latency_steps_range: Tuple[int, int] = (0, 1)
+    randomize_action_latency: bool = False
+
+    # Perceived object position noise/latency, standing in for a real camera-based
+    # estimator instead of Gazebo ground truth. Only fed into the observation —
+    # reward/success logic keeps using ground truth so training signal stays correct.
+    perception_pos_noise_std: float = 0.01  # meters
+    perception_latency_steps_range: Tuple[int, int] = (0, 2)
+    randomize_perception_noise: bool = False
+    randomize_perception_latency: bool = False
+
     # Gravity noise
     gravity_noise_std: float = 0.02  # m/s^2
 
+    # Object shape randomization
+    object_shapes: Tuple[str, ...] = ('box', 'cylinder', 'sphere')
+    randomize_object_shape: bool = True
+
     # Enable flags
     randomize_object_pos: bool = True
-    randomize_object_size: bool = False
-    randomize_object_color: bool = False
-    randomize_target_pos: bool = False
-    randomize_physics: bool = False
+    randomize_object_size: bool = True
+    randomize_object_color: bool = True
+    randomize_target_pos: bool = True
+    randomize_physics: bool = True
     randomize_observations: bool = True
     randomize_actions: bool = False
 
@@ -79,11 +96,61 @@ class DomainRandomizer:
         noisy_action = randomizer.add_action_noise(action)
     """
 
+    # Nuisance parameters scaled by set_difficulty() for Automatic Domain
+    # Randomization (see ADRCallback in train_rl.py). Object/target position
+    # ranges are intentionally excluded — those are already widened per
+    # curriculum stage by PickPlaceEnv._apply_stage_randomization.
+    _ADR_NARROW = {
+        'obj_size_range': (1.0, 1.0),
+        'friction_range': (1.0, 1.0),
+        'mass_noise_std': 0.0,
+        'gravity_noise_std': 0.0,
+        'joint_pos_noise_std': 0.0,
+        'odom_pos_noise_std': 0.0,
+        'odom_theta_noise_std': 0.0,
+        'action_noise_std': 0.0,
+        'perception_pos_noise_std': 0.0,
+        'action_latency_steps_range': (0, 0),
+        'perception_latency_steps_range': (0, 0),
+        'hue_shift_range': (0.0, 0.0),
+        'saturation_range': (1.0, 1.0),
+        'brightness_range': (1.0, 1.0),
+    }
+
     def __init__(self, config: RandomizationConfig = None):
         self.config = config or RandomizationConfig()
         self.rng = np.random.default_rng()
         self.current_episode_params = {}
+        self._action_buffer = deque()
+        self._perception_buffer = deque()
+        # Wide (level=1.0) endpoints are this instance's starting values, so
+        # any caller-supplied overrides become the ADR ceiling too.
+        self._adr_wide = {name: getattr(self.config, name) for name in self._ADR_NARROW}
+        self._adr_level = 1.0
         self._randomize_episode_params()
+
+    def set_difficulty(self, level: float) -> None:
+        """Scale nuisance-randomization ranges linearly between a narrow
+        baseline (level=0, ~no variation) and this randomizer's original wide
+        ranges (level=1). Driven by eval performance via ADRCallback in
+        train_rl.py, following OpenAI's Automatic Domain Randomization: start
+        narrow so the policy learns the base motion before facing full
+        randomization, then widen as it demonstrates it can handle more."""
+        level = float(np.clip(level, 0.0, 1.0))
+        self._adr_level = level
+        for name, narrow in self._ADR_NARROW.items():
+            wide = self._adr_wide[name]
+            if isinstance(wide, tuple):
+                lo = narrow[0] + level * (wide[0] - narrow[0])
+                hi = narrow[1] + level * (wide[1] - narrow[1])
+                if isinstance(wide[0], int) and isinstance(narrow[0], int):
+                    lo, hi = int(round(lo)), int(round(hi))
+                setattr(self.config, name, (lo, hi))
+            else:
+                setattr(self.config, name, narrow + level * (wide - narrow))
+
+    def get_difficulty(self) -> float:
+        return self._adr_level
 
     def seed(self, seed: int):
         """Set random seed for reproducibility."""
@@ -115,6 +182,27 @@ class DomainRandomizer:
         else:
             mass_noise, friction, gravity_noise = 0.0, 1.0, 0.0
 
+        if cfg.randomize_object_shape and len(cfg.object_shapes) > 1:
+            shape = cfg.object_shapes[self.rng.integers(len(cfg.object_shapes))]
+        else:
+            shape = cfg.object_shapes[0] if cfg.object_shapes else 'box'
+
+        # Latency values stay fixed for the episode (a real control loop/perception
+        # pipeline doesn't change its lag mid-episode); buffers reset so last episode's
+        # queued actions/estimates don't leak into the new one.
+        if cfg.randomize_action_latency:
+            action_latency_steps = int(self.rng.integers(
+                cfg.action_latency_steps_range[0], cfg.action_latency_steps_range[1] + 1))
+        else:
+            action_latency_steps = 0
+        if cfg.randomize_perception_latency:
+            perception_latency_steps = int(self.rng.integers(
+                cfg.perception_latency_steps_range[0], cfg.perception_latency_steps_range[1] + 1))
+        else:
+            perception_latency_steps = 0
+        self._action_buffer.clear()
+        self._perception_buffer.clear()
+
         self.current_episode_params = {
             'obj_scale': scale,
             'obj_size': cfg.nominal_obj_size * scale,
@@ -124,6 +212,9 @@ class DomainRandomizer:
             'mass_noise': mass_noise,
             'friction': friction,
             'gravity_noise': gravity_noise,
+            'shape': shape,
+            'action_latency_steps': action_latency_steps,
+            'perception_latency_steps': perception_latency_steps,
         }
 
     def randomize_object_position(self) -> np.ndarray:
@@ -170,7 +261,8 @@ class DomainRandomizer:
         else:
             return noisy_obs
 
-        noisy_obs[base_slice.start:base_slice.start + 2] += self.rng.normal(0, cfg.odom_pos_noise_std, 2)
+        noisy_obs[base_slice.start:base_slice.start +
+                  2] += self.rng.normal(0, cfg.odom_pos_noise_std, 2)
         noisy_obs[base_slice.stop - 1] += self.rng.normal(0, cfg.odom_theta_noise_std)
 
         return noisy_obs
@@ -183,6 +275,37 @@ class DomainRandomizer:
         noisy_action = action + self.rng.normal(
             0, self.config.action_noise_std, action.shape)
         return np.clip(noisy_action, -1.0, 1.0)
+
+    def apply_action_latency(self, action: np.ndarray) -> np.ndarray:
+        """Delay actions by this episode's sampled lag to emulate actuator/control-loop
+        latency: the action actually executed now is one commanded a few steps ago."""
+        steps = self.current_episode_params.get('action_latency_steps', 0)
+        if steps <= 0:
+            return action
+        self._action_buffer.append(np.array(action, copy=True))
+        if len(self._action_buffer) > steps:
+            return self._action_buffer.popleft()
+        return self._action_buffer[0]
+
+    def perceive_object_position(self, true_pos: np.ndarray) -> np.ndarray:
+        """Return a noisy, latency-delayed estimate of the object position, standing in
+        for a real camera-based perception pipeline instead of Gazebo ground truth.
+
+        Intended for observation construction only — reward/success checks should keep
+        using ground truth so the training signal doesn't degrade along with perception.
+        """
+        cfg = self.config
+        pos = np.array(true_pos, dtype=np.float64, copy=True)
+        if cfg.randomize_perception_noise:
+            pos = pos + self.rng.normal(0, cfg.perception_pos_noise_std, pos.shape)
+
+        steps = self.current_episode_params.get('perception_latency_steps', 0)
+        if steps <= 0:
+            return pos
+        self._perception_buffer.append(pos)
+        if len(self._perception_buffer) > steps:
+            return self._perception_buffer.popleft()
+        return self._perception_buffer[0]
 
     def reset_episode(self):
         """Call at the start of each episode to re-randomize per-episode params."""

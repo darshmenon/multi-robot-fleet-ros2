@@ -4,12 +4,42 @@ import argparse
 import math
 import os
 import torch
-from sb3_contrib import TQC
-from stable_baselines3.common.save_util import load_from_zip_file
-from stable_baselines3.common.callbacks import CheckpointCallback, EvalCallback, BaseCallback
-from stable_baselines3.common.monitor import Monitor
-from stable_baselines3.common.vec_env import SubprocVecEnv, DummyVecEnv, VecNormalize
-from pickplace_rl_mobile.pickplace_env import PickPlaceEnv
+import yaml
+
+# torch.optim.Adam lazily imports torch._dynamo (and transitively triton) on
+# construction. If that first happens after TensorFlow is loaded (sb3_contrib
+# pulls it in transitively), triton's bundled LLVM collides with TensorFlow's
+# and segfaults on import. Constructing a throwaway Adam here forces that
+# import to happen first, while the process is still TF-free.
+torch.optim.Adam(torch.nn.Linear(1, 1).parameters())
+
+from stable_baselines3.common.save_util import load_from_zip_file  # noqa: E402
+from stable_baselines3.common.callbacks import CheckpointCallback, EvalCallback, BaseCallback  # noqa: E402,E501
+from stable_baselines3.common.monitor import Monitor  # noqa: E402
+from stable_baselines3.common.vec_env import SubprocVecEnv, DummyVecEnv, VecNormalize  # noqa: E402
+from pickplace_rl_mobile.pickplace_env import PickPlaceEnv  # noqa: E402
+from pickplace_rl_mobile import agent_factory  # noqa: E402
+
+
+class AtomicCheckpointCallback(CheckpointCallback):
+    """CheckpointCallback saves straight to its final path, so a process kill
+    mid-write (OOM, manual kill, crash) leaves a truncated, unloadable zip —
+    which is exactly what happened to a prior run's checkpoint at 785000 steps.
+    Save to a temp path first and rename into place, which is atomic on the
+    same filesystem, so a checkpoint file is either the old one or a complete
+    new one, never a partial write.
+    """
+
+    def _on_step(self) -> bool:
+        if self.n_calls % self.save_freq != 0:
+            return True
+        final_path = self._checkpoint_path(extension='zip')
+        tmp_path = final_path + '.tmp'
+        self.model.save(tmp_path)
+        os.replace(tmp_path, final_path)
+        if self.verbose >= 2:
+            print(f"Saving model checkpoint to {final_path}")
+        return True
 
 
 class SaveVecNormalizeCallback(BaseCallback):
@@ -61,37 +91,80 @@ class EntropyDecayCallback(BaseCallback):
         return True
 
 
+def _load_curriculum_config() -> dict:
+    """Load stage thresholds from config/curriculum.yaml, falling back to the
+    values this project has always used if the file is missing/invalid."""
+    defaults = {
+        # Lowered from (50/250/600/900) → (30/150/400/700) for domain randomization,
+        # then further reduced to account for multi-shape generalization difficulty.
+        'advance_thresholds': {1: 25.0, 2: 120.0, 3: 350.0, 4: 600.0},
+        'revert_thresholds': {2: 60.0, 3: 200.0, 4: 450.0, 5: 700.0},
+        'adaptive': {'window': 5, 'epsilon': 5.0, 'floor_ratio': 0.6},
+    }
+    path = agent_factory.resolve_config_path('curriculum.yaml')
+    if not path:
+        return defaults
+    try:
+        with open(path) as f:
+            data = yaml.safe_load(f) or {}
+        for key, fallback in defaults.items():
+            value = data.get(key)
+            if isinstance(value, dict):
+                merged = dict(fallback)
+                merged.update({int(k): v for k, v in value.items()} if key != 'adaptive'
+                              else value)
+                defaults[key] = merged
+        return defaults
+    except Exception as exc:
+        print(f"Warning: could not load {path} ({exc}); using built-in curriculum thresholds")
+        return defaults
+
+
 class CurriculumCallback(BaseCallback):
-    """Advance or revert staged curricula based on evaluation results."""
+    """Advance or revert staged curricula based on evaluation results.
 
-    # Lowered from (50/250/600/900) to account for wider domain randomization.
-    ADVANCE_THRESHOLDS = {
-        1: 30.0,
-        2: 150.0,
-        3: 400.0,
-        4: 700.0,
-    }
+    Default mode advances/reverts on fixed reward thresholds (from
+    config/curriculum.yaml). With adaptive=True, a stage instead advances
+    once eval reward plateaus (rolling improvement below `epsilon` over the
+    last `window` evals) provided it has cleared `floor_ratio` of the fixed
+    advance threshold as a safety floor — this lets stages that learn faster
+    than expected advance sooner, and slower stages still get the same floor
+    guarantee as fixed-threshold mode.
+    """
 
-    # Revert to previous stage if reward falls this far below advance threshold.
-    REVERT_THRESHOLDS = {
-        2: 80.0,
-        3: 250.0,
-        4: 550.0,
-        5: 800.0,
-    }
-
-    def __init__(self, eval_callback: EvalCallback, eval_env, starting_stage: int):
+    def __init__(self, eval_callback: EvalCallback, eval_env, starting_stage: int,
+                 adaptive: bool = False):
         super().__init__()
         self.eval_callback = eval_callback
         self.eval_env = eval_env
         self.current_stage = int(starting_stage)
+        self.adaptive = adaptive
         self._last_eval_step = 0
+        self._history = {}
+
+        cfg = _load_curriculum_config()
+        self.ADVANCE_THRESHOLDS = cfg['advance_thresholds']
+        self.REVERT_THRESHOLDS = cfg['revert_thresholds']
+        self._adapt_window = int(cfg['adaptive']['window'])
+        self._adapt_epsilon = float(cfg['adaptive']['epsilon'])
+        self._adapt_floor_ratio = float(cfg['adaptive']['floor_ratio'])
 
     def _set_stage(self, stage: int, mean_reward: float, reason: str) -> None:
         self.training_env.env_method('set_curriculum_stage', stage)
         self.eval_env.env_method('set_curriculum_stage', stage)
         self.current_stage = stage
         print(f"Curriculum {reason} to stage {stage} (eval reward {mean_reward:.2f})")
+
+    def _plateaued(self, mean_reward: float) -> bool:
+        history = self._history.setdefault(self.current_stage, [])
+        history.append(mean_reward)
+        if len(history) < self._adapt_window:
+            return False
+        window = history[-self._adapt_window:]
+        improvement = window[-1] - window[0]
+        floor = self.ADVANCE_THRESHOLDS.get(self.current_stage)
+        above_floor = floor is None or window[-1] >= floor * self._adapt_floor_ratio
+        return improvement < self._adapt_epsilon and above_floor
 
     def _on_step(self) -> bool:
         if self.current_stage <= 0:
@@ -106,16 +179,68 @@ class CurriculumCallback(BaseCallback):
 
         # Revert if reward has regressed significantly
         revert_threshold = self.REVERT_THRESHOLDS.get(self.current_stage)
-        if revert_threshold is not None and mean_reward < revert_threshold and self.current_stage > 1:
+        if revert_threshold is not None and mean_reward < revert_threshold and self.current_stage > 1:  # noqa: E501
             self._set_stage(self.current_stage - 1, mean_reward, "REVERT")
             return True
 
-        # Advance if reward is strong enough
-        if self.current_stage < 5:
-            advance_threshold = self.ADVANCE_THRESHOLDS.get(self.current_stage)
-            if advance_threshold is not None and mean_reward >= advance_threshold:
-                self._set_stage(self.current_stage + 1, mean_reward, "ADVANCE")
+        if self.current_stage >= 5:
+            return True
 
+        # Advance if reward is strong enough (fixed threshold), or — in
+        # adaptive mode — once reward plateaus above the safety floor.
+        advance_threshold = self.ADVANCE_THRESHOLDS.get(self.current_stage)
+        if advance_threshold is not None and mean_reward >= advance_threshold:
+            self._set_stage(self.current_stage + 1, mean_reward, "ADVANCE")
+        elif self.adaptive and self._plateaued(mean_reward):
+            self._set_stage(self.current_stage + 1, mean_reward, "ADVANCE (adaptive plateau)")
+
+        return True
+
+
+class AutomaticDomainRandomizationCallback(BaseCallback):
+    """Automatic Domain Randomization (ADR): widen the DomainRandomizer's
+    nuisance ranges (object size, friction, mass/gravity noise, action and
+    perception noise/latency) as eval performance improves, and narrow them
+    back if performance regresses — reusing the same eval-triggered signal
+    and thresholds CurriculumCallback uses to advance/revert task stages.
+    Rationale: starting training at full nuisance randomization fights the
+    policy before it has learned the base motion (OpenAI's Rubik's-cube ADR).
+
+    Object/target position randomization is untouched here — that's already
+    widened per curriculum stage by PickPlaceEnv._apply_stage_randomization.
+    """
+
+    def __init__(self, curriculum_callback: CurriculumCallback, step: float = 0.15,
+                 start_level: float = 0.0):
+        super().__init__()
+        self.curriculum_callback = curriculum_callback
+        self.step = step
+        self.level = start_level
+        self._last_eval_step = 0
+
+    def _set_level(self, level: float, mean_reward: float, reason: str) -> None:
+        self.level = max(0.0, min(1.0, level))
+        self.training_env.env_method('set_randomization_level', self.level)
+        self.curriculum_callback.eval_env.env_method('set_randomization_level', self.level)
+        print(f"ADR {reason} randomization level to {self.level:.2f} (eval reward {mean_reward:.2f})")  # noqa: E501
+
+    def _on_step(self) -> bool:
+        eval_callback = self.curriculum_callback.eval_callback
+        if eval_callback.n_calls == self._last_eval_step:
+            return True
+        if eval_callback.n_calls % eval_callback.eval_freq != 0:
+            return True
+        self._last_eval_step = eval_callback.n_calls
+        mean_reward = eval_callback.last_mean_reward
+
+        stage = self.curriculum_callback.current_stage
+        advance_threshold = self.curriculum_callback.ADVANCE_THRESHOLDS.get(stage)
+        revert_threshold = self.curriculum_callback.REVERT_THRESHOLDS.get(stage)
+
+        if advance_threshold is not None and mean_reward >= advance_threshold and self.level < 1.0:
+            self._set_level(self.level + self.step, mean_reward, "widening")
+        elif revert_threshold is not None and mean_reward < revert_threshold and self.level > 0.0:
+            self._set_level(self.level - self.step, mean_reward, "narrowing")
         return True
 
 
@@ -126,11 +251,13 @@ def _infer_observation_mode(load_model: str | None) -> str:
         data, _, _ = load_from_zip_file(load_model, device='auto')
         obs_shape = tuple(data['observation_space'].shape)
     except Exception as exc:
-        print(f"Could not inspect checkpoint observation space ({exc}); using full observation mode")
+        print(
+            f"Could not inspect checkpoint observation space ({exc}); using full observation mode")
         return 'full'
 
     if obs_shape == (27,):
-        print(f"Detected legacy checkpoint observation space {obs_shape}; enabling legacy27 observation mode")
+        print(
+            f"Detected legacy checkpoint observation space {obs_shape}; enabling legacy27 observation mode")  # noqa: E501
         return 'legacy27'
     print(f"Detected checkpoint observation space {obs_shape}; using full observation mode")
     return 'full'
@@ -144,7 +271,8 @@ def _load_vecnormalize_or_fallback(vecnorm_path: str, raw_env, norm_reward: bool
         env.norm_reward = norm_reward
         return env
     except Exception as exc:
-        print(f"Warning: could not load VecNormalize stats from {vecnorm_path} ({exc}); starting fresh")
+        print(
+            f"Warning: could not load VecNormalize stats from {vecnorm_path} ({exc}); starting fresh")  # noqa: E501
         return VecNormalize(raw_env, norm_obs=True, norm_reward=norm_reward, clip_obs=10.0)
 
 
@@ -175,6 +303,7 @@ def make_env(
     curriculum_stage=0,
     observation_mode='full',
     enable_domain_randomization=True,
+    enable_assist=True,
 ):
     """Factory that returns a thunk creating a monitored PickPlaceEnv."""
     def _init():
@@ -184,6 +313,7 @@ def make_env(
             curriculum_stage=curriculum_stage,
             observation_mode=observation_mode,
             enable_domain_randomization=enable_domain_randomization,
+            enable_assist=enable_assist,
         )
         # Log additional info metrics in monitor.csv
         kw = (
@@ -198,6 +328,8 @@ def make_env(
             'dist_to_obj',
             'finger_joint',
             'is_success',
+            'success_rate',
+            'assist_scale',
             'curriculum_stage',
             'curriculum_target_phase',
             'stage_success',
@@ -206,14 +338,22 @@ def make_env(
     return _init
 
 
-# Base ROS domain ID for parallel worlds (20-29 avoids conflict with default 0)
-_MULTI_WORLD_BASE_DOMAIN = 20
-_SINGLE_WORLD_TRAIN_PARTITION = 'sim_0'
-_SINGLE_WORLD_EVAL_PARTITION = 'sim_1'
+# Base ROS domain ID for parallel worlds (20-29 avoids conflict with default 0).
+# Overridable so a second training run (e.g. a different policy_arch experiment)
+# can share the machine without colliding on ROS domain / Gazebo transport with
+# a run already using the defaults.
+_MULTI_WORLD_BASE_DOMAIN = int(os.environ.get('PICKPLACE_DOMAIN_BASE', 20))
+_SINGLE_WORLD_TRAIN_PARTITION = os.environ.get('PICKPLACE_TRAIN_PARTITION', 'sim_0')
+_SINGLE_WORLD_EVAL_PARTITION = os.environ.get('PICKPLACE_EVAL_PARTITION', 'sim_1')
 _DEFAULT_N_EVAL_EPISODES = 10
+_DEFAULT_CALLBACK_FREQ = 10000
 
 
-def train(total_timesteps=500000, save_dir='./models', n_envs=1, load_model=None, curriculum_stage=0):
+def train(total_timesteps=500000, save_dir='./models', n_envs=1, load_model=None, curriculum_stage=0,  # noqa: E501
+          algo='tqc', policy_arch='mlp', adaptive_curriculum=False,
+          eval_freq=_DEFAULT_CALLBACK_FREQ, n_eval_episodes=_DEFAULT_N_EVAL_EPISODES,
+          checkpoint_freq=_DEFAULT_CALLBACK_FREQ, gradient_steps=None,
+          adaptive_domain_randomization=False, adr_step=0.15, lr_schedule='constant'):
     os.makedirs(save_dir, exist_ok=True)
     load_model = load_model.strip() if isinstance(load_model, str) else load_model
     observation_mode = _infer_observation_mode(load_model)
@@ -243,12 +383,14 @@ def train(total_timesteps=500000, save_dir='./models', n_envs=1, load_model=None
     if n_envs > 1:
         raw_env = SubprocVecEnv([
             make_env(
-                     monitor_path=os.path.join(monitor_dir, f'train_env_{i}.monitor.csv'),
-                     ros_domain_id=_MULTI_WORLD_BASE_DOMAIN + i,
-                     gz_partition=f'sim_{i}',
-                     curriculum_stage=curriculum_stage,
-                     observation_mode=observation_mode,
-                     enable_domain_randomization=True)
+                monitor_path=os.path.join(monitor_dir, f'train_env_{i}.monitor.csv'),
+                ros_domain_id=_MULTI_WORLD_BASE_DOMAIN + i,
+                gz_partition=f'sim_{i}',
+                curriculum_stage=curriculum_stage,
+                observation_mode=observation_mode,
+                enable_domain_randomization=True,
+                enable_assist=True,
+            )
             for i in range(n_envs)
         ])
     else:
@@ -260,6 +402,7 @@ def train(total_timesteps=500000, save_dir='./models', n_envs=1, load_model=None
                 curriculum_stage=curriculum_stage,
                 observation_mode=observation_mode,
                 enable_domain_randomization=True,
+                enable_assist=True,
             )
         ])
 
@@ -278,6 +421,7 @@ def train(total_timesteps=500000, save_dir='./models', n_envs=1, load_model=None
                 curriculum_stage=curriculum_stage,
                 observation_mode=observation_mode,
                 enable_domain_randomization=False,
+                enable_assist=False,
             )
         ])
     else:
@@ -291,18 +435,21 @@ def train(total_timesteps=500000, save_dir='./models', n_envs=1, load_model=None
                 curriculum_stage=curriculum_stage,
                 observation_mode=observation_mode,
                 enable_domain_randomization=False,
+                enable_assist=False,
             )
         ])
     if load_model and resume_vecnorm_path:
-        eval_env = _load_vecnormalize_or_fallback(resume_vecnorm_path, eval_raw_env, norm_reward=False)
+        eval_env = _load_vecnormalize_or_fallback(
+            resume_vecnorm_path, eval_raw_env, norm_reward=False)
     else:
         eval_env = VecNormalize(eval_raw_env, norm_obs=True, norm_reward=False, clip_obs=10.0)
     eval_env.training = False
     eval_env.norm_reward = False
 
-    ckpt_freq = max(10000 // n_envs, 1)
-    eval_freq = max(10000 // n_envs, 1)
-    checkpoint_callback = CheckpointCallback(
+    ckpt_freq = max(int(checkpoint_freq) // n_envs, 1)
+    eval_freq = max(int(eval_freq) // n_envs, 1)
+    n_eval_episodes = max(int(n_eval_episodes), 1)
+    checkpoint_callback = AtomicCheckpointCallback(
         save_freq=ckpt_freq,
         save_path=save_dir,
         name_prefix='pickplace_model'
@@ -313,7 +460,7 @@ def train(total_timesteps=500000, save_dir='./models', n_envs=1, load_model=None
         best_model_save_path=best_model_dir,
         log_path=save_dir,
         eval_freq=eval_freq,
-        n_eval_episodes=_DEFAULT_N_EVAL_EPISODES,
+        n_eval_episodes=n_eval_episodes,
         deterministic=True,
         callback_on_new_best=SaveBestVecNormalizeCallback(best_model_dir),
     )
@@ -321,85 +468,91 @@ def train(total_timesteps=500000, save_dir='./models', n_envs=1, load_model=None
         eval_callback=eval_callback,
         eval_env=eval_env,
         starting_stage=curriculum_stage,
+        adaptive=adaptive_curriculum,
     )
 
-    # 3-layer 512-unit network: bigger than default [256,256] to capture
-    # the complex mapping from 24-dim obs to 9-dim continuous actions.
-    policy_kwargs = dict(net_arch=[512, 512, 512])
-
     if load_model:
-        print(f"Loading existing model from {load_model}...")
-        model = TQC.load(
-            load_model,
-            env=env,
-            tensorboard_log=os.path.join(save_dir, 'tensorboard'),
+        print(f"Loading existing {algo.upper()} model from {load_model}...")
+        model = agent_factory.load_model(
+            algo, load_model, env=env, tensorboard_log=os.path.join(save_dir, 'tensorboard'),
         )
 
-        # Keep ent_coef at 0.1 on resume — 0.3 was too aggressive and hurt convergence.
-        model.ent_coef = 0.1
-        model.ent_coef_tensor = torch.tensor(0.1, device=model.device)
-        if model.log_ent_coef is not None:
-            with torch.no_grad():
-                model.log_ent_coef.data.fill_(math.log(0.1))
-        print("Set ent_coef=0.1 on resume")
+        if agent_factory.is_entropy_tunable(algo):
+            # Keep ent_coef at 0.1 on resume — 0.3 was too aggressive and hurt convergence.
+            model.ent_coef = 0.1
+            model.ent_coef_tensor = torch.tensor(0.1, device=model.device)
+            if model.log_ent_coef is not None:
+                with torch.no_grad():
+                    model.log_ent_coef.data.fill_(math.log(0.1))
+            print("Set ent_coef=0.1 on resume")
 
-        model.gradient_steps = 4
-        print("Set gradient_steps=4 on resume")
+        if agent_factory.is_off_policy(algo):
+            model.gradient_steps = int(gradient_steps) if gradient_steps is not None else 4
+            print(f"Set gradient_steps={model.gradient_steps} on resume")
 
-        # Load replay buffer if available — avoids cold-start problem entirely.
-        replay_buf_candidates = [
-            os.path.join(save_dir, 'replay_buffer.pkl'),
-            os.path.join(load_model_dir, 'replay_buffer.pkl') if load_model_dir else '',
-        ]
-        replay_buf_path = next((path for path in replay_buf_candidates if path and os.path.exists(path)), None)
-        if replay_buf_path:
-            try:
-                model.load_replay_buffer(replay_buf_path)
-                replay_obs_shape = tuple(model.replay_buffer.observations.shape[2:])
-                expected_obs_shape = tuple(model.observation_space.shape)
-                if replay_obs_shape != expected_obs_shape:
-                    print(
-                        f"Warning: replay buffer obs shape {replay_obs_shape} does not match "
-                        f"env shape {expected_obs_shape}; resetting buffer"
-                    )
+            # Load replay buffer if available — avoids cold-start problem entirely.
+            replay_buf_candidates = [
+                os.path.join(save_dir, 'replay_buffer.pkl'),
+                os.path.join(load_model_dir, 'replay_buffer.pkl') if load_model_dir else '',
+            ]
+            replay_buf_path = next(
+                (path for path in replay_buf_candidates if path and os.path.exists(path)), None)
+            if replay_buf_path:
+                try:
+                    model.load_replay_buffer(replay_buf_path)
+                    replay_obs_shape = tuple(model.replay_buffer.observations.shape[2:])
+                    expected_obs_shape = tuple(model.observation_space.shape)
+                    if replay_obs_shape != expected_obs_shape:
+                        print(
+                            f"Warning: replay buffer obs shape {replay_obs_shape} does not match "
+                            f"env shape {expected_obs_shape}; resetting buffer"
+                        )
+                        _reset_replay_buffer(model)
+                        _schedule_replay_prefill(model)
+                    else:
+                        print(f"Loaded replay buffer ({model.replay_buffer.size()} transitions)")
+                except Exception as exc:
+                    print(f"Warning: could not load replay buffer from {replay_buf_path} ({exc})")
                     _reset_replay_buffer(model)
                     _schedule_replay_prefill(model)
-                else:
-                    print(f"Loaded replay buffer ({model.replay_buffer.size()} transitions)")
-            except Exception as exc:
-                print(f"Warning: could not load replay buffer from {replay_buf_path} ({exc})")
-                _reset_replay_buffer(model)
+            else:
+                # No saved buffer — pre-fill with policy rollouts before first update
+                # so the agent has a diverse starting distribution to learn from.
                 _schedule_replay_prefill(model)
-        else:
-            # No saved buffer — pre-fill with policy rollouts before first update
-            # so TQC has a diverse starting distribution to learn from.
-            _schedule_replay_prefill(model)
     else:
-        print("Initializing new TQC model...")
-        model = TQC(
-            'MlpPolicy',
-            env,
-            learning_rate=3e-4,
-            buffer_size=1000000,
-            learning_starts=1000,
-            batch_size=1024,
-            tau=0.005,
-            gamma=0.99,
-            train_freq=1,
-            gradient_steps=2,
-            top_quantiles_to_drop_per_net=2,
-            ent_coef=0.3,           # decayed to 0.05 by EntropyDecayCallback
-            policy_kwargs=policy_kwargs,
-            verbose=1,
-            device='auto',
-            tensorboard_log=os.path.join(save_dir, 'tensorboard')
+        print(f"Initializing new {algo.upper()} model (policy_arch={policy_arch}, "
+              f"lr_schedule={lr_schedule})...")
+        model = agent_factory.create_model(
+            algo, env, policy_arch=policy_arch,
+            tensorboard_log=os.path.join(save_dir, 'tensorboard'),
+            device='auto', verbose=1, lr_schedule=lr_schedule,
         )
+        if agent_factory.is_off_policy(algo) and gradient_steps is not None:
+            model.gradient_steps = int(gradient_steps)
+            print(f"Set gradient_steps={model.gradient_steps}")
 
     callbacks = [checkpoint_callback, vecnorm_callback, eval_callback, curriculum_callback]
-    if not load_model:
+    if not load_model and agent_factory.is_entropy_tunable(algo):
         callbacks.append(EntropyDecayCallback(initial=0.3, final=0.05, decay_steps=100000))
 
-    print(f"Starting TQC training for {total_timesteps} timesteps across {n_envs} env(s)...")
+    if adaptive_domain_randomization:
+        # Curriculum stage 0 means "no curriculum, train on the full task" — ADR has
+        # no advance/revert thresholds to trigger on there, so start it at full
+        # randomization (matches the pre-ADR default) instead of stalling narrow forever.
+        start_level = 0.0 if curriculum_stage > 0 else 1.0
+        env.env_method('set_randomization_level', start_level)
+        eval_env.env_method('set_randomization_level', start_level)
+        callbacks.append(AutomaticDomainRandomizationCallback(
+            curriculum_callback, step=adr_step, start_level=start_level,
+        ))
+        print(
+            f"Automatic Domain Randomization enabled (start_level={start_level:.2f}, step={adr_step})")  # noqa: E501
+
+    print(
+        f"Starting {algo.upper()} training for {total_timesteps} timesteps across {n_envs} env(s) "
+        f"(eval_freq={eval_freq}, n_eval_episodes={n_eval_episodes}, "
+        f"checkpoint_freq={ckpt_freq})..."
+    )
     model.learn(
         total_timesteps=total_timesteps,
         callback=callbacks,
@@ -410,7 +563,8 @@ def train(total_timesteps=500000, save_dir='./models', n_envs=1, load_model=None
     final_model_path = os.path.join(save_dir, 'pickplace_final_model')
     model.save(final_model_path)
     env.save(vecnorm_path)
-    model.save_replay_buffer(os.path.join(save_dir, 'replay_buffer'))
+    if agent_factory.is_off_policy(algo):
+        model.save_replay_buffer(os.path.join(save_dir, 'replay_buffer'))
     print(f"Training complete! Model → {final_model_path}, VecNormalize → {vecnorm_path}")
 
     env.close()
@@ -427,8 +581,34 @@ def main():
                         help='Number of parallel Gazebo worlds (default: 1)')
     parser.add_argument('--load-model', type=str, default=None,
                         help='Path to a saved model to resume training (default: None)')
-    parser.add_argument('--curriculum-stage', type=int, default=0,
-                        help='Curriculum stage: 0=full, 1=reach, 2=grasp, 3=lift, 4=transport, 5=place')
+    parser.add_argument('--curriculum-stage', type=int, default=1,
+                        help='Curriculum stage: 0=full, 1=reach, 2=grasp, 3=lift, 4=transport, 5=place')  # noqa: E501
+    parser.add_argument('--algo', type=str, default='tqc', choices=agent_factory.ALGOS,
+                        help='RL algorithm (default: tqc)')
+    parser.add_argument('--policy-arch', type=str, default='mlp', choices=agent_factory.POLICY_ARCHS,  # noqa: E501
+                        help='Policy feature-extractor architecture (default: mlp)')
+    parser.add_argument('--adaptive-curriculum', action='store_true',
+                        help='Advance curriculum stages on reward-plateau detection instead of '
+                             'fixed thresholds only (see config/curriculum.yaml)')
+    parser.add_argument('--eval-freq', type=int, default=_DEFAULT_CALLBACK_FREQ,
+                        help=f'Evaluate every N env steps before n-env scaling (default: {_DEFAULT_CALLBACK_FREQ})')  # noqa: E501
+    parser.add_argument('--n-eval-episodes', type=int, default=_DEFAULT_N_EVAL_EPISODES,
+                        help=f'Number of episodes per evaluation batch (default: {_DEFAULT_N_EVAL_EPISODES})')  # noqa: E501
+    parser.add_argument('--checkpoint-freq', type=int, default=_DEFAULT_CALLBACK_FREQ,
+                        help=f'Checkpoint every N env steps before n-env scaling (default: {_DEFAULT_CALLBACK_FREQ})')  # noqa: E501
+    parser.add_argument('--gradient-steps', type=int, default=None,
+                        help='Off-policy gradient updates per env step; default keeps algorithm/resume setting')  # noqa: E501
+    parser.add_argument('--adaptive-domain-randomization', action='store_true',
+                        help='Automatic Domain Randomization: start nuisance randomization '
+                             '(object size, friction, mass/gravity noise, action/perception '
+                             'noise and latency) narrow and widen it on the same eval signal '
+                             'that advances/reverts curriculum stages')
+    parser.add_argument('--adr-step', type=float, default=0.15,
+                        help='ADR randomization-level step per advance/revert (default: 0.15)')
+    parser.add_argument('--lr-schedule', type=str, default='constant', choices=agent_factory.LR_SCHEDULES,  # noqa: E501
+                        help='Learning-rate schedule for new models: constant (default) or '
+                             'linear decay to 0 over total-timesteps. Only applies when starting '
+                             'fresh, not on --load-model resume')
 
     args, unknown = parser.parse_known_args()
 
@@ -438,6 +618,16 @@ def main():
         n_envs=args.n_envs,
         load_model=args.load_model,
         curriculum_stage=args.curriculum_stage,
+        algo=args.algo,
+        policy_arch=args.policy_arch,
+        adaptive_curriculum=args.adaptive_curriculum,
+        eval_freq=args.eval_freq,
+        n_eval_episodes=args.n_eval_episodes,
+        checkpoint_freq=args.checkpoint_freq,
+        gradient_steps=args.gradient_steps,
+        adaptive_domain_randomization=args.adaptive_domain_randomization,
+        adr_step=args.adr_step,
+        lr_schedule=args.lr_schedule,
     )
 
 

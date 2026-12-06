@@ -1,3 +1,5 @@
 sensors: []
 # Octomap updater disabled — MTC handles collision checking via its own planning scene.
+# A live octomap makes plan_execution flag the next trajectory component invalid
+# ("path to execute became invalid") once the grasped object is attached, aborting MTC execute.
 # Re-enable for live point cloud obstacle avoidance outside of MTC demos.

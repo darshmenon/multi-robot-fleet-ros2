@@ -100,6 +100,23 @@
         </geometry>
       </collision>
     </link>
+    <!-- The pad is merged into this link by the fixed joint and its own friction is dropped in the SDF,
+         so the grip has to be set here too (same as the 2F-140). -->
+    <gazebo reference="${prefix}${fingerprefix}_inner_finger">
+      <mu1>2.0</mu1>
+      <mu2>2.0</mu2>
+      <collision name="${prefix}${fingerprefix}_inner_finger_collision">
+        <surface>
+          <friction>
+            <torsional>
+              <coefficient>0.456</coefficient>
+              <use_patch_radius>true</use_patch_radius>
+              <patch_radius>0.05</patch_radius>
+            </torsional>
+          </friction>
+        </surface>
+      </collision>
+    </gazebo>
   </xacro:macro>
 
    <!-- Finger pad link, the default are the "big pads" with rubber-->
@@ -124,6 +141,11 @@
         </material>
       </collision>
     </link>
+    <!-- Grippy rubber pads: unset friction fell back to the simulator default and the cube slipped out -->
+    <gazebo reference="${prefix}${fingerprefix}_inner_finger_pad">
+      <mu1>2.0</mu1>
+      <mu2>2.0</mu2>
+    </gazebo>
   </xacro:macro>
 
   <xacro:macro name="outer_finger_joint" params="prefix fingerprefix">
@@ -175,7 +197,7 @@
       <parent link="${prefix}robotiq_arg2f_base_link" />
       <child link="${prefix}left_outer_knuckle" />
       <axis xyz="1 0 0" />
-      <limit lower="0" upper="0.8" velocity="2.0" effort="1000" />
+      <limit lower="0" upper="0.8" velocity="2.0" effort="20" />
     </joint>
     <xacro:finger_joints prefix="${prefix}" fingerprefix="left" reflect="1.0"/>
   </xacro:macro>
@@ -186,7 +208,7 @@
       <parent link="${prefix}robotiq_arg2f_base_link" />
       <child link="${prefix}right_outer_knuckle" />
       <axis xyz="1 0 0" />
-      <limit lower="0" upper="0.81" velocity="2.0" effort="1000" />
+      <limit lower="0" upper="0.81" velocity="2.0" effort="20" />
       <mimic joint="${prefix}finger_joint" multiplier="1" offset="0" />
     </joint>
     <xacro:finger_joints prefix="${prefix}" fingerprefix="right" reflect="-1.0"/>

@@ -41,9 +41,28 @@ arm_controller:
     constraints:
       stopped_velocity_tolerance: 0.1
       goal_time: 5.0
+      # Without these the controller reports success however far the arm is from the path (a stalled move passed).
+      # Normal moves peak near 0.63 rad of tracking error, the observed stalls above 4 rad.
+      shoulder_pan_joint: {trajectory: 1.0, goal: 0.1}
+      shoulder_lift_joint: {trajectory: 1.0, goal: 0.1}
+      elbow_joint: {trajectory: 1.0, goal: 0.1}
+      wrist_1_joint: {trajectory: 1.0, goal: 0.1}
+      wrist_2_joint: {trajectory: 1.0, goal: 0.1}
+      wrist_3_joint: {trajectory: 1.0, goal: 0.1}
 gripper_controller:
   ros__parameters:
     joint: finger_joint
+    # Robotiq in Gazebo often stalls short of the commanded finger position;
+    # without this, GripperCommand goals never finish and MTC execute hangs.
+    # Stall detection is off: on a stall the controller holds the *measured* position, which drops the squeeze
+    # force to zero, so the gripped object creeps, tilts and the fingers drift open. Instead the close goal is
+    # accepted within goal_tolerance: contact stops the finger short of the commanded close target (0.1 rad for a thin
+    # cylinder, ~0.5 rad for a 5 cm box), so 0.5 completes the goal at contact while the controller keeps driving
+    # toward the target (squeeze stays on). A fully open gripper is 0.8 away, so it can't report success early.
+    allow_stalling: false
+    stall_timeout: 0.5
+    stall_velocity_threshold: 0.001
+    goal_tolerance: 0.5
 # arm_with_gripper_controller:
 #   ros__parameters:
 #     joints:
